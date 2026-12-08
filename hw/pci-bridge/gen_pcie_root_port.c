@@ -168,3 +168,19 @@ static const TypeInfo gen_rp_dev_info = {
     type_register_static(&gen_rp_dev_info);
  }
  type_init(gen_rp_register_types)
+    bool atomic_comp32;
+    bool atomic_comp64;
+    if (grp->atomic_comp32 || grp->atomic_comp64) {
+        uint32_t atomics = 0;
+
+        if (grp->atomic_comp32) {
+            atomics |= PCI_EXP_DEVCAP2_ATOMIC_COMP32;
+        }
+        if (grp->atomic_comp64) {
+            atomics |= PCI_EXP_DEVCAP2_ATOMIC_COMP64;
+        }
+        pci_long_test_and_set_mask(d->config + d->exp.exp_cap + PCI_EXP_DEVCAP2,
+                                   atomics);
+    }
+    DEFINE_PROP_BOOL("x-atomic-comp32", GenPCIERootPort, atomic_comp32, false),
+    DEFINE_PROP_BOOL("x-atomic-comp64", GenPCIERootPort, atomic_comp64, false),

@@ -243,3 +243,4 @@ static void pcie_port_register_types(void)
 }
 
 type_init(pcie_port_register_types)
+    DEFINE_PROP_BOOL("x-atomic-route", PCIEPort, atomic_route, false),

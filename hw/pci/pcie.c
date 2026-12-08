@@ -1398,3 +1398,9 @@ bool pcie_ats_enabled(const PCIDevice *dev)
     return (pci_get_word(dev->config + dev->exp.ats_cap + PCI_ATS_CTRL) &
                 PCI_ATS_CTRL_ENABLE) != 0;
 }
+    if ((type == PCI_EXP_TYPE_UPSTREAM || type == PCI_EXP_TYPE_DOWNSTREAM) &&
+        object_dynamic_cast(OBJECT(dev), TYPE_PCIE_PORT) &&
+        PCIE_PORT(dev)->atomic_route) {
+        pci_long_test_and_set_mask(exp_cap + PCI_EXP_DEVCAP2,
+                                   PCI_EXP_DEVCAP2_ATOMIC_ROUTE);
+    }

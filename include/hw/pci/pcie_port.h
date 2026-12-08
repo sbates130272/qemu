@@ -95,3 +95,4 @@ struct PCIERootPortClass {
 };
 
 #endif /* QEMU_PCIE_PORT_H */
+    bool        atomic_route;
