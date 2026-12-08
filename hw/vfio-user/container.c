@@ -18,6 +18,7 @@
 #include "system/ramblock.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
+#include "qemu/host-utils.h"
 
 /*
  * When DMA space is the physical address space, the region add/del listeners
@@ -46,12 +47,12 @@ struct VFIOUserDMARange {
     uint64_t size;
     int fd;             /* -1: reached by DMA_READ/DMA_WRITE only; not owned */
     uint64_t offset;    /* of iova within fd */
-    bool readonly;
+    uint32_t prot;      /* VFIO_DMA_MAP_FLAG_READ/WRITE */
 };
 
 static void vfio_user_track_dma(VFIOUserContainer *container, hwaddr iova,
                                 uint64_t size, int fd, uint64_t offset,
-                                bool readonly)
+                                uint32_t prot)
 {
     VFIOUserDMARange *r;
 
@@ -60,7 +61,7 @@ static void vfio_user_track_dma(VFIOUserContainer *container, hwaddr iova,
         if (r->iova == iova && r->size == size) {
             r->fd = fd;
             r->offset = offset;
-            r->readonly = readonly;
+            r->prot = prot;
             return;
         }
     }
@@ -70,7 +71,7 @@ static void vfio_user_track_dma(VFIOUserContainer *container, hwaddr iova,
     r->size = size;
     r->fd = fd;
     r->offset = offset;
-    r->readonly = readonly;
+    r->prot = prot;
     QLIST_INSERT_HEAD(&container->dma_ranges, r, next);
 }
 
@@ -121,7 +122,7 @@ static int vfio_user_send_dma_unmap(VFIOUserContainer *container,
  */
 int vfio_user_container_dma_map(VFIOUserContainer *container, hwaddr iova,
                                 uint64_t size, int fd, uint64_t offset,
-                                bool readonly)
+                                uint32_t prot)
 {
     Error *local_err = NULL;
     int ret = 0;
@@ -131,14 +132,10 @@ int vfio_user_container_dma_map(VFIOUserContainer *container, hwaddr iova,
 
     vfio_user_request_msg(&msgp->hdr, VFIO_USER_DMA_MAP, sizeof(*msgp), 0);
     msgp->argsz = sizeof(struct vfio_iommu_type1_dma_map);
-    msgp->flags = VFIO_DMA_MAP_FLAG_READ;
+    msgp->flags = prot & (VFIO_DMA_MAP_FLAG_READ | VFIO_DMA_MAP_FLAG_WRITE);
     msgp->offset = offset;
     msgp->iova = iova;
     msgp->size = size;
-
-    if (!readonly) {
-        msgp->flags |= VFIO_DMA_MAP_FLAG_WRITE;
-    }
 
     trace_vfio_user_dma_map(msgp->iova, msgp->size, msgp->offset, msgp->flags,
                             container->proxy->async_ops);
@@ -179,7 +176,7 @@ int vfio_user_container_dma_map(VFIOUserContainer *container, hwaddr iova,
     }
 
     if (ret == 0) {
-        vfio_user_track_dma(container, iova, size, fd, offset, readonly);
+        vfio_user_track_dma(container, iova, size, fd, offset, prot);
     }
 
     return ret;
@@ -190,6 +187,8 @@ static int vfio_user_dma_map(const VFIOContainer *bcontainer, hwaddr iova,
                              MemoryRegion *mrp)
 {
     VFIOUserContainer *container = VFIO_IOMMU_USER(bcontainer);
+    uint32_t prot = VFIO_DMA_MAP_FLAG_READ |
+                    (readonly ? 0 : VFIO_DMA_MAP_FLAG_WRITE);
     int fd = memory_region_get_fd(mrp);
     uint64_t offset = 0;
 
@@ -201,8 +200,33 @@ static int vfio_user_dma_map(const VFIOContainer *bcontainer, hwaddr iova,
         offset = qemu_ram_block_host_offset(mrp->ram_block, vaddr);
     }
 
+    if (memory_region_is_ram_device(mrp)) {
+        /*
+         * A BAR area a VFIO device made mappable, which QEMU mapped itself.
+         * With x-peer-mmio, announce it as the device described it: its
+         * access, and, if the RAM block has no file of its own, the file the
+         * area was mapped from.
+         */
+        uint64_t pgmask = (1ULL << ctz64(bcontainer->pgsizes)) - 1;
+        uint64_t in_mr = (uintptr_t)vaddr -
+                         (uintptr_t)memory_region_get_ram_ptr(mrp);
+        uint64_t fd_offset = 0;
+        int peer_fd = vfio_user_peer_region_file(container, mrp, in_mr, size,
+                                                 &prot, &fd_offset);
+
+        if (!prot) {
+            return 0;
+        }
+        /* The server maps what it is given, so keep it page aligned. */
+        if (fd == -1 && peer_fd != -1 &&
+            !((iova | size | fd_offset) & pgmask)) {
+            fd = peer_fd;
+            offset = fd_offset;
+        }
+    }
+
     return vfio_user_container_dma_map(container, iova, size, fd, offset,
-                                       readonly);
+                                       prot);
 }
 
 /*
@@ -268,7 +292,7 @@ static int vfio_user_dma_unmap(const VFIOContainer *bcontainer,
 
         if (vfio_user_container_dma_map(container, keep->iova, keep->size,
                                         keep->fd, keep->offset,
-                                        keep->readonly)) {
+                                        keep->prot)) {
             error_report("vfio-user: cannot map back 0x%"PRIx64" size "
                          "0x%"PRIx64" after an unmap of part of it",
                          keep->iova, keep->size);
@@ -365,12 +389,16 @@ vfio_user_container_connect(AddressSpace *as, VFIODevice *vbasedev,
 
     vfio_address_space_insert(space, bcontainer);
 
-    if (!vfio_listener_register(bcontainer, errp)) {
-        goto listener_release_exit;
-    }
-
+    /*
+     * Before the VFIO listener: registering it replays the current memory map,
+     * and what it announces for a VFIO device's BARs depends on this.
+     */
     if (vbasedev->proxy->flags & VFIO_PROXY_PEER_MMIO) {
         vfio_user_peer_mmio_register(container, as, vbasedev->dev);
+    }
+
+    if (!vfio_listener_register(bcontainer, errp)) {
+        goto listener_release_exit;
     }
 
     bcontainer->initialized = true;
@@ -379,6 +407,7 @@ vfio_user_container_connect(AddressSpace *as, VFIODevice *vbasedev,
 
 listener_release_exit:
     vfio_listener_unregister(bcontainer);
+    vfio_user_peer_mmio_unregister(container);
     if (vioc->release) {
         vioc->release(bcontainer);
     }
