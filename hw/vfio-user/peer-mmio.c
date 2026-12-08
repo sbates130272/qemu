@@ -10,23 +10,35 @@
  * DMA_READ/DMA_WRITE messages, which QEMU turns into ordinary MMIO accesses
  * on the target BAR (the same path as a DMA access by any emulated device).
  *
+ * When the target is itself a VFIO device (a vfio-user server), its region
+ * info says how each BAR may be reached, and the announcement follows it: the
+ * region's read and write permission, and, for the areas it made mappable, its
+ * file descriptor, so that the server can map them (see
+ * vfio_user_peer_region_file()).  A QEMU device has no region info and is
+ * announced as above.
+ *
  * This plays the part of the IOMMU mapping that a host would have to set up
  * before one device may reach another's BAR: the policy is per initiator, and
  * the owner of the container decides.  Only BARs of other PCI devices are
  * announced: never the container's own device (the server would otherwise
- * deadlock on its own socket), nor ECAM or platform MMIO.
+ * deadlock on its own socket), nor ECAM or platform MMIO.  Nothing about a
+ * BAR's MSI-X table or PBA is special: access follows the guest's IOMMU
+ * configuration if there is one, and is not restricted if there is none, as for
+ * any other bus-master DMA.
  *
- * Limitations: the address space is assumed to be the system address space
- * with the PCI memory window mapped at 0 (the PC machine types), and a vIOMMU
- * in front of the device is not handled.
+ * Limitation: the address space is assumed to be the system address space
+ * with the PCI memory window mapped at 0 (the PC machine types).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
 
+#include <linux/vfio.h>
+
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_device.h"
+#include "hw/vfio/pci.h"
 #include "hw/vfio-user/container.h"
 #include "hw/vfio-user/trace.h"
 #include "qapi/error.h"
@@ -81,37 +93,44 @@ static void peer_mmio_commit(MemoryListener *listener)
 }
 
 /*
- * Is @mr, or a region it is nested in, @top?  A BAR is often a container of
- * several regions (registers, an MSI-X table, ...), and the memory core hands
- * the listener the leaf regions of the flat view, so a section has to be tied
- * back to its BAR through the region tree.  The tree is used, and not the BAR's
- * address, because a PCI bus address is not always the address the listener's
- * address space sees (machines with an offset or an alias for the PCI window).
+ * Where @mr is within @top, counted from the start of @top, or false if it is
+ * not nested in it.  A BAR is often a container of several regions (registers,
+ * an MSI-X table, ...), and the memory core hands the listener the leaf regions
+ * of the flat view, so a section has to be tied back to its BAR through the
+ * region tree.  The tree is used, and not the BAR's address, because a PCI bus
+ * address is not always the address the listener's address space sees
+ * (machines with an offset or an alias for the PCI window), and because the
+ * result does not change when the guest moves the BAR.
  */
-static bool peer_mmio_region_in(MemoryRegion *mr, MemoryRegion *top)
+static bool peer_mmio_offset_in(MemoryRegion *mr, MemoryRegion *top,
+                                uint64_t *offset)
 {
-    while (mr) {
+    uint64_t sum = 0;
+
+    while (mr != top) {
         Object *container;
 
-        if (mr == top) {
-            return true;
+        if (!mr) {
+            return false;
         }
+        sum += object_property_get_uint(OBJECT(mr), "addr", &error_abort);
         container = object_property_get_link(OBJECT(mr), "container", NULL);
         mr = container ? MEMORY_REGION(container) : NULL;
     }
 
-    return false;
+    *offset = sum;
+    return true;
 }
 
 /*
- * The PCI device other than the container's own whose memory BAR @section is
- * part of, or NULL.  Regions a PCI device owns that are not a BAR (the legacy
- * VGA window, a LPC bridge's RCRB) do not qualify.
+ * The PCI device other than the container's own whose memory BAR holds @mr, or
+ * NULL, and, in @bar, the number of that BAR.  Regions a PCI device owns that
+ * are not a BAR (the legacy VGA window, a LPC bridge's RCRB) do not qualify.
  */
-static PCIDevice *peer_mmio_bar_owner(VFIOUserPeerMMIO *peer,
-                                      MemoryRegionSection *section)
+static PCIDevice *peer_mmio_bar_owner(VFIOUserPeerMMIO *peer, MemoryRegion *mr,
+                                      int *bar)
 {
-    Object *owner = memory_region_owner(section->mr);
+    Object *owner = memory_region_owner(mr);
     PCIDevice *pdev;
     int i;
 
@@ -123,17 +142,109 @@ static PCIDevice *peer_mmio_bar_owner(VFIOUserPeerMMIO *peer,
     pdev = PCI_DEVICE(owner);
     for (i = 0; i < PCI_NUM_REGIONS; i++) {
         PCIIORegion *r = &pdev->io_regions[i];
+        uint64_t in_bar;
 
         if (i == PCI_ROM_SLOT || !r->size || !r->memory ||
-            (r->type & PCI_BASE_ADDRESS_SPACE_IO)) {
+            (r->type & PCI_BASE_ADDRESS_SPACE_IO) ||
+            !peer_mmio_offset_in(mr, r->memory, &in_bar)) {
             continue;
         }
-        if (peer_mmio_region_in(section->mr, r->memory)) {
-            return pdev;
-        }
+        *bar = i;
+        return pdev;
     }
 
     return NULL;
+}
+
+/* The access a VFIO region allows, as VFIO_DMA_MAP_FLAG_* bits. */
+static uint32_t peer_mmio_region_prot(VFIORegion *region)
+{
+    uint32_t prot = 0;
+
+    if (region->flags & VFIO_REGION_INFO_FLAG_READ) {
+        prot |= VFIO_DMA_MAP_FLAG_READ;
+    }
+    if (region->flags & VFIO_REGION_INFO_FLAG_WRITE) {
+        prot |= VFIO_DMA_MAP_FLAG_WRITE;
+    }
+
+    return prot;
+}
+
+/*
+ * The access to announce for BAR @bar of @pdev: what the memory core or the
+ * guest's mapping allows (@prot), and, if @pdev is a VFIO device (a vfio-user
+ * server), no more than its region info allows.  Zero if the server is not to
+ * reach it.
+ */
+static uint32_t peer_mmio_prot(PCIDevice *pdev, int bar, uint32_t prot)
+{
+    VFIORegion *region;
+
+    if (!object_dynamic_cast(OBJECT(pdev), TYPE_VFIO_PCI_DEVICE)) {
+        return prot;
+    }
+
+    region = &VFIO_PCI_DEVICE(pdev)->bars[bar].region;
+
+    return region->size ? prot & peer_mmio_region_prot(region) : prot;
+}
+
+/*
+ * For @mr, an area that a VFIO device (a vfio-user server) made mappable and
+ * QEMU mapped from its file, and [offset, offset + size) of it: the file to map
+ * the range from, and, in @fd_offset, where in it, or -1 if there is none.  The
+ * RAM block of such a region has no file of its own, so the VFIO listener
+ * would announce the area without one.  @prot is narrowed to the access the
+ * device's region allows.  Without x-peer-mmio, and for the container's own
+ * device, this says nothing, so that what the VFIO listener announces does not
+ * change.
+ */
+int vfio_user_peer_region_file(VFIOUserContainer *container, MemoryRegion *mr,
+                               uint64_t offset, uint64_t size, uint32_t *prot,
+                               uint64_t *fd_offset)
+{
+    VFIOUserPeerMMIO *peer = container->peer_mmio;
+    Object *owner = memory_region_owner(mr);
+    VFIOPCIDevice *vdev;
+    int i, j;
+
+    if (!peer || !owner || owner == OBJECT(peer->self) ||
+        !object_dynamic_cast(owner, TYPE_VFIO_PCI_DEVICE)) {
+        return -1;
+    }
+
+    vdev = VFIO_PCI_DEVICE(owner);
+    for (i = 0; i < PCI_ROM_SLOT; i++) {
+        VFIORegion *region = &vdev->bars[i].region;
+
+        for (j = 0; j < region->nr_mmaps; j++) {
+            VFIOMmap *m = &region->mmaps[j];
+
+            if (mr != &m->mem || offset + size > m->size) {
+                continue;
+            }
+
+            *prot &= peer_mmio_region_prot(region);
+
+            /*
+             * Only for a device whose regions have files of their own, as a
+             * vfio-user server's do: for a kernel VFIO device the file would
+             * be the device fd itself, which must not be handed to another
+             * process.
+             */
+            if (!vdev->vbasedev.use_region_fds) {
+                return -1;
+            }
+
+            /* The file QEMU mapped the area from, and where in it. */
+            *fd_offset = m->fd_offset + offset;
+            return m->fd >= 0 ? m->fd :
+                   vfio_device_get_region_fd(&vdev->vbasedev, region->nr);
+        }
+    }
+
+    return -1;
 }
 
 static VFIOUserPeerRange *peer_mmio_find(VFIOUserPeerMMIO *peer, hwaddr iova,
@@ -154,18 +265,18 @@ static VFIOUserPeerRange *peer_mmio_find(VFIOUserPeerMMIO *peer, hwaddr iova,
 
 /* Tell the server about [iova, iova + size), a peer BAR. */
 static void peer_mmio_announce(VFIOUserPeerMMIO *peer, PCIDevice *owner,
-                               hwaddr iova, uint64_t size, bool readonly,
+                               hwaddr iova, uint64_t size, uint32_t prot,
                                VFIOUserPeerIOMMU *origin)
 {
     VFIOUserPeerRange *range;
     int ret;
 
-    if (peer_mmio_find(peer, iova, size)) {
+    if (!prot || peer_mmio_find(peer, iova, size)) {
         return;
     }
 
     ret = vfio_user_container_dma_map(peer->container, iova, size, -1, 0,
-                                      readonly);
+                                      prot);
     if (ret) {
         warn_report("vfio-user: cannot map BAR of %s at 0x%"PRIx64
                     " size 0x%"PRIx64" for peer access: %s",
@@ -173,7 +284,7 @@ static void peer_mmio_announce(VFIOUserPeerMMIO *peer, PCIDevice *owner,
         return;
     }
 
-    trace_vfio_user_peer_mmio_add(owner->name, iova, size, readonly);
+    trace_vfio_user_peer_mmio_add(owner->name, iova, size, prot);
 
     range = g_new0(VFIOUserPeerRange, 1);
     range->iova = iova;
@@ -243,6 +354,7 @@ static void peer_mmio_iommu_notify(IOMMUNotifier *n, IOMMUTLBEntry *iotlb)
     MemoryRegionSection target = { };
     PCIDevice *owner;
     hwaddr xlat, len = size;
+    int bar;
 
     if (iotlb->target_as != &address_space_memory) {
         return;
@@ -265,10 +377,19 @@ static void peer_mmio_iommu_notify(IOMMUNotifier *n, IOMMUTLBEntry *iotlb)
         return;
     }
 
-    owner = peer_mmio_bar_owner(peer, &target);
+    owner = peer_mmio_bar_owner(peer, target.mr, &bar);
     if (owner) {
+        uint32_t prot = 0;
+
+        if (iotlb->perm & IOMMU_RO) {
+            prot |= VFIO_DMA_MAP_FLAG_READ;
+        }
+        if (iotlb->perm & IOMMU_WO) {
+            prot |= VFIO_DMA_MAP_FLAG_WRITE;
+        }
+
         peer_mmio_announce(peer, owner, iova, size,
-                           !(iotlb->perm & IOMMU_WO), giommu);
+                           peer_mmio_prot(owner, bar, prot), giommu);
     }
 }
 
@@ -329,6 +450,7 @@ static void peer_mmio_region_add(MemoryListener *listener,
     PCIDevice *owner;
     hwaddr iova;
     uint64_t size;
+    int bar;
 
     /* A vIOMMU translating this device: follow the guest's mappings. */
     if (memory_region_is_iommu(section->mr)) {
@@ -349,9 +471,13 @@ static void peer_mmio_region_add(MemoryListener *listener,
         return;
     }
 
-    owner = peer_mmio_bar_owner(peer, section);
+    owner = peer_mmio_bar_owner(peer, section->mr, &bar);
     if (owner) {
-        peer_mmio_announce(peer, owner, iova, size, section->readonly, NULL);
+        uint32_t prot = VFIO_DMA_MAP_FLAG_READ |
+                        (section->readonly ? 0 : VFIO_DMA_MAP_FLAG_WRITE);
+
+        peer_mmio_announce(peer, owner, iova, size,
+                           peer_mmio_prot(owner, bar, prot), NULL);
     }
 }
 
